@@ -2,6 +2,10 @@
 -- @author cfillion
 -- @version 0.8.5
 -- @changelog Fix monospaced font selection on macOS ARM
+-- @provides
+--   [linux64 main=main,midi_editor,midi_inlineeditor,midi_eventlisteditor,mediaexplorer] .
+--   cfillion_Interactive ReaScript/New file 1.lua
+--   cfillion_Interactive ReaScript/New file 2.lua
 -- @link
 --   cfillion.ca https://cfillion.ca
 --   Forum Thread https://forum.cockos.com/showthread.php?t=177324
