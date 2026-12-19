@@ -1,0 +1,74 @@
+local source = debug.getinfo(1, 'S').source:match('^@(.*)$')
+if not source then
+  reaper.ShowMessageBox('Could not locate Install_ReaMidiValhalla.lua.', 'ReaMidiValhalla installer', 0)
+  return
+end
+
+local separator = package.config:sub(1, 1)
+local source_dir = source:match('^(.*)[/\\]') or '.'
+local source_root = source_dir
+local source_check = io.open(source_root .. separator .. 'ReaMidiValhalla.lua', 'rb')
+if source_check then
+  source_check:close()
+else
+  source_root = source_dir .. separator .. 'ReaMidiValhalla'
+end
+local resource = reaper.GetResourcePath()
+local target_dir = resource .. separator .. 'Scripts' .. separator .. 'ReaMidiValhalla'
+local target_main = target_dir .. separator .. 'ReaMidiValhalla.lua'
+local legacy_main = resource .. separator .. 'Scripts' .. separator .. 'RiffAnalyzer' .. separator .. 'RiffAnalyzer.lua'
+local legacy_root_main = resource .. separator .. 'Scripts' .. separator .. 'RiffAnalyzer.lua'
+
+local function join(base, name)
+  return base .. separator .. name
+end
+
+local function copy_file(from, to)
+  local input, err = io.open(from, 'rb')
+  if not input then return false, err end
+  local data = input:read('*a')
+  input:close()
+  local output, werr = io.open(to, 'wb')
+  if not output then return false, werr end
+  output:write(data)
+  output:close()
+  return true
+end
+
+reaper.RecursiveCreateDirectory(target_dir, 0)
+reaper.RecursiveCreateDirectory(join(target_dir, 'lib'), 0)
+
+local files = {
+  'bass.lua', 'chords.lua', 'dsp.lua', 'engine.lua', 'groove_presets.lua', 'i18n.lua', 'keys.lua',
+  'notemap.lua', 'patterns.lua', 'settings.lua', 'util.lua', 'wav.lua',
+}
+local errors = {}
+local ok, err = copy_file(join(source_root, 'ReaMidiValhalla.lua'), target_main)
+if not ok then errors[#errors + 1] = 'ReaMidiValhalla.lua: ' .. tostring(err) end
+for _, name in ipairs(files) do
+  ok, err = copy_file(join(source_root, 'lib' .. separator .. name), join(target_dir, 'lib' .. separator .. name))
+  if not ok then errors[#errors + 1] = 'lib/' .. name .. ': ' .. tostring(err) end
+end
+
+if #errors > 0 then
+  reaper.ShowMessageBox('Installation could not copy every file:\n\n' .. table.concat(errors, '\n'), 'ReaMidiValhalla installer', 0)
+  return
+end
+
+local command_id = 0
+if reaper.AddRemoveReaScript then
+  reaper.AddRemoveReaScript(false, 0, legacy_main, true)
+  reaper.AddRemoveReaScript(false, 0, legacy_root_main, true)
+  command_id = reaper.AddRemoveReaScript(true, 0, target_main, true) or 0
+end
+
+local message = 'ReaMidiValhalla was copied to:\n' .. target_dir .. '\n\n'
+if command_id > 0 then
+  message = message .. 'The action was added. Search for “ReaMidiValhalla” in the Actions list.'
+else
+  message = message .. 'Open the Actions list and load this script manually:\n' .. target_main
+end
+if not reaper.ImGui_CreateContext then
+  message = message .. '\n\nReaImGui is missing. Install it with ReaPack, then restart REAPER.'
+end
+reaper.ShowMessageBox(message, 'ReaMidiValhalla installer', 0)
