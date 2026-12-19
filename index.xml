@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<index version="1" commit="3d65097b567bacdd34a4c310b10ea2126abb4aea" name="ReaTeam Scripts">
+<index version="1" commit="36fb08c20ad0268ded3505b4237f034887ff4239" name="ReaTeam Scripts">
   <category name="Cursor">
     <reapack name="amagalma_Move edit cursor to closest item edge (among the selected items).lua" type="script" desc="Move edit cursor to closest item edge (among the selected items)">
       <metadata>
@@ -4175,6 +4175,7 @@ Fix a potential infinite loop]]></changelog>
 {\pard \ql \f0 \sa0 \li360 \fi-360 \bullet \tx360\tab The correct dry run action will be smartly chosen\par}
 {\pard \ql \f0 \sa0 \li360 \fi-360 \bullet \tx360\tab Time Selection is taken into account\par}
 {\pard \ql \f0 \sa0 \li360 \fi-360 \bullet \tx360\tab An FX chain must be visible\par}
+{\pard \ql \f0 \sa0 \li360 \fi-360 \bullet \tx360\tab FX placed after the last selected FX are bypassed in both measurements (not inside containers)\par}
 {\pard \ql \f0 \sa0 \li360 \fi-360 \bullet \tx360\tab Shows detailed report\par}
 {\pard \ql \f0 \sa0 \li360 \fi-360 \bullet \tx360\tab JS_ReaScriptAPI and SWS Extensions are required\sa180\par}
 }
@@ -4195,6 +4196,19 @@ Fix a potential infinite loop]]></changelog>
       <version name="2.01" author="amagalma" time="2026-08-14T12:08:28Z">
         <changelog><![CDATA[- Added stereo-only or multichannel calculation]]></changelog>
         <source main="main">https://github.com/ReaTeam/ReaScripts/raw/f02d4550b3fefba2cbc8dde78c6837d56cba05af/FX/amagalma_Calculate%20difference%20in%20LUFS%20for%20selected%20or%20all%20FX%20of%20focused%20FX%20chain.lua</source>
+      </version>
+      <version name="3.00" author="amagalma" time="2026-12-19T09:56:47Z">
+        <changelog><![CDATA[- Only the selected FX are compared. FX after the last selected FX (root level of the chain) are bypassed in both measurements, in order to speed things up
+- FX states are always restored, even if an error occurs
+- Fixed various bugs in edge cases
+- Improved Report
+- Selected bypassed FX are enabled for the measurement (and flagged in the report); when no FX is selected, bypassed FX are skipped
+- Offline FX are skipped; if no measurable FX remain, nothing is measured
+- Track FX: stops with a message if the track's FX chain is disabled
+- Stops with a message if the track or item is muted, or if a container holding the FX is bypassed, offline or has its wet at 0%
+- FX with their wet at exactly 0% are skipped
+- v3 improved with the help of Claude AI]]></changelog>
+        <source main="main">https://github.com/ReaTeam/ReaScripts/raw/36fb08c20ad0268ded3505b4237f034887ff4239/FX/amagalma_Calculate%20difference%20in%20LUFS%20for%20selected%20or%20all%20FX%20of%20focused%20FX%20chain.lua</source>
       </version>
     </reapack>
     <reapack name="amagalma_Center in screen the floating FX or FX Chain.lua" type="script" desc="Center in screen the floating FX or FX Chain">
