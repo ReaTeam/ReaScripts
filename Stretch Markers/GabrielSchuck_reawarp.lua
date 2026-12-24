@@ -1,16 +1,17 @@
 -- @description reawarp: audio warping (beat detection, warp, tempo map, groove match, quantize)
 -- @author Gabriel Schuck
--- @version 1.0.8
+-- @version 1.0.9
 -- @license GPL-3.0-or-later
 -- @changelog
---   Audio quantize via MIDI with multitrack follower sync: with one audio item
---   selected, the other items follow it as "Sync other items" says (for stems:
---   quantize the instrumental, and the vocal grouped with it follows). With several
---   audio items selected, each one is quantized on its own, as before.
---   An item in a group is followed by its group only, also with "Sync other items"
---   at 2 or 3 (warp, tempo map, change song tempo and quantize).
---   Bug fix: Double/Halve BPM with several items selected also changed the items
---   overlapping them (a loop on another track) when "Sync other items" was on.
+--   New action: Warp without stretch markers. For a song with a steady tempo (made
+--   to a click), the item takes the project tempo by its speed alone (pitch kept),
+--   its downbeat on a bar line, and follows later changes of the project tempo.
+--   No stretch markers, and the project tempo is not touched (several songs in one
+--   session). A song whose tempo varies would drift from the grid: reawarp asks first.
+--   With one item selected, the other items follow it (multitrack).
+--   Bug fix: where the snare plays ahead of the kick (beats 2 and 4 against 1 and 3),
+--   the beats went onto the snare and the kick sounded late against the click
+--   (heard on a drum stem). Each kind of beat now goes onto its own hits.
 -- @links
 --   GitHub https://github.com/gabrielschuck/reawarp
 -- @about
@@ -42,6 +43,7 @@
 -- @provides
 --   [main] GabrielSchuck_reawarp/actions/GabrielSchuck_reawarp - Analyze beats.lua
 --   [main] GabrielSchuck_reawarp/actions/GabrielSchuck_reawarp - Warp item to project tempo.lua
+--   [main] GabrielSchuck_reawarp/actions/GabrielSchuck_reawarp - Warp item to project tempo without stretch markers.lua
 --   [main] GabrielSchuck_reawarp/actions/GabrielSchuck_reawarp - Tempo map from item.lua
 --   [main] GabrielSchuck_reawarp/actions/GabrielSchuck_reawarp - Fixed project tempo from item.lua
 --   [main] GabrielSchuck_reawarp/actions/GabrielSchuck_reawarp - Match groove to first item.lua
@@ -708,6 +710,7 @@ function M.near_jumps(times)
   return near
 end
 
+M.align_split = 15 -- ms between beats 1/3 and 2/4 for each kind to take its own offset
 M.align_limit = 4 -- ms around the song's offset, for the beats near a jump of half a beat
 function M.align_attacks(times, env, envrate, snap, limited)
   local n = #env
@@ -730,34 +733,65 @@ function M.align_attacks(times, env, envrate, snap, limited)
   local W = 16 -- beats on each side for the local offset
   local nb = #times
   -- offset profile per beat (sum over the window computed with prefix sums)
-  local prof = {}
+  local prof, prof2 = {}, {}
   for o = -R, R do
     breath()
-    local col = {}
-    local acc = 0
+    local col, alt = {}, {}
+    local acc, acc2 = 0, { 0, 0 }
     for i = 1, nb do
       -- the peak of rise strength within 2 ms of the offset, so the profile is smooth
       local t = times[i] + o / envrate
-      acc = acc + max(at(t - 1 / envrate), at(t), at(t + 1 / envrate))
+      local v = max(at(t - 1 / envrate), at(t), at(t + 1 / envrate))
+      acc = acc + v
       col[i] = acc
+      local c = i % 2 + 1
+      acc2[c] = acc2[c] + v
+      alt[i] = acc2[c]
     end
     prof[o] = col
+    prof2[o] = alt
   end
-  local offs = {}
-  for i = 1, nb do
-    local a, z = max(1, i - W), min(nb, i + W)
-    local best, bo, sum, cnt = -1, 0, 0, 0
-    for o = -R, R do
-      local v = prof[o][z] - (a > 1 and prof[o][a - 1] or 0)
-      sum = sum + v; cnt = cnt + 1
-      -- prefer small offsets on ties (the detector is right on average)
-      v = v * (1 - 0.1 * abs(o) / R)
-      if v > best then best, bo = v, o end
+  -- the window's sum at offset o: all beats a..z, or (kind) only those of i's kind
+  local function wsum(o, i, a, z, kind)
+    if not kind then return prof[o][z] - (a > 1 and prof[o][a - 1] or 0) end
+    local col = prof2[o]
+    if (z - i) % 2 ~= 0 then z = z - 1 end
+    if (a - i) % 2 ~= 0 then a = a + 1 end
+    if z < a then return 0 end
+    return col[z] - (a > 2 and col[a - 2] or 0)
+  end
+  local function offsets(kind)
+    local offs = {}
+    for i = 1, nb do
+      local a, z = max(1, i - W), min(nb, i + W)
+      local best, bo, sum, cnt = -1, 0, 0, 0
+      for o = -R, R do
+        local v = wsum(o, i, a, z, kind)
+        sum = sum + v; cnt = cnt + 1
+        -- prefer small offsets on ties (the detector is right on average)
+        v = v * (1 - 0.1 * abs(o) / R)
+        if v > best then best, bo = v, o end
+      end
+      -- only a clear peak counts
+      if best <= 1.3 * sum / cnt then bo = 0 end
+      offs[i] = bo
     end
-    -- only a clear peak counts
-    if best <= 1.3 * sum / cnt then bo = 0 end
-    offs[i] = bo
+    return offs
   end
+  local offs = offsets(false)
+  -- Beats 1 and 3 against 2 and 4 (alternate beats): in some grooves the two
+  -- sit apart, the snare pushed ahead of the kick by 20-30 ms (Celebration,
+  -- drums alone: the offset went to the snares, and the kick played 25 ms
+  -- behind the click). There each kind of beat takes its own offset; only
+  -- when they sit clearly apart over the whole song, as otherwise half of
+  -- the beats measure the offset less well.
+  local kind = offsets(true)
+  local k1, k2 = {}, {}
+  for i = 1, nb do
+    if i % 2 == 1 then k1[#k1 + 1] = kind[i] else k2[#k2 + 1] = kind[i] end
+  end
+  local split = #k2 >= 8 and abs(median(k1) - median(k2)) >= M.align_split * rate
+  if split then offs = kind end
   -- near a jump of half a beat (limited[i], see M.analyze) the local offset is
   -- kept near the song's own: there the window mixes beats marked on the
   -- off-beats with the others, and the measure misleads (heard: 18 ms too
@@ -775,7 +809,11 @@ function M.align_attacks(times, env, envrate, snap, limited)
   local out = {}
   for i = 1, nb do
     local w = {}
-    for k = max(1, i - 4), min(nb, i + 4) do w[#w + 1] = offs[k] end
+    if split then
+      for k = i - 8, i + 8, 2 do if k >= 1 and k <= nb then w[#w + 1] = offs[k] end end
+    else
+      for k = max(1, i - 4), min(nb, i + 4) do w[#w + 1] = offs[k] end
+    end
     local bo = median(w)
     local a, z = max(1, i - W), min(nb, i + W)
     local t = times[i] + bo / envrate
@@ -785,7 +823,7 @@ function M.align_attacks(times, env, envrate, snap, limited)
       -- come a few ms after the first one, which is what the ear hears
       local r = round(12 * rate)
       local c = floor(t * envrate + 1.5)
-      local typ = (prof[bo][z] - (a > 1 and prof[bo][a - 1] or 0)) / (z - a + 1)
+      local typ = wsum(bo, i, a, z, split) / (split and max(1, (z - a) // 2 + 1) or (z - a + 1))
       for k = c - r, c + r do
         local v = d[k] or 0
         if v >= 0.8 * typ and v > 0 and v >= (d[k - 1] or 0) and v >= (d[k + 1] or 0) then
@@ -1369,6 +1407,9 @@ STRINGS.en = {
     .. "The item was moved %.3f s to align its downbeat. "
     .. "Note: other items with a beats timebase may have moved.",
   downbeat_set = "%s: beat %d set as beat 1 (%.0f ms from the cursor, time signature %s). Apply the warp or the tempo map again.",
+  rate_done = "%s: %.2f BPM, now at the project tempo (%.2f BPM, speed %.1f%%), no stretch markers. The downbeat falls on bar %d; the beats are at most %d ms from the grid.",
+  rate_ask = "%s varies in tempo: with one speed for the whole song, a beat would land up to %d ms from the grid. Warp (with stretch markers) follows it better.\n\nApply anyway?",
+  rate_map = " The project tempo changes within the item: one speed follows only the tempo at its downbeat; Warp follows a tempo map.",
   bpm_done = "%s: project tempo set to %.2f BPM (fixed, no tempo map). The item was moved %.3f s so its downbeat falls on bar %d. Note: other items with a beats timebase may have moved.",
   bpm_varies = " The item's tempo varies from %.1f to %.1f BPM: for a song whose tempo changes, Tempo map or Warp follow it better.",
   ask_bpm_map = "The project has tempo markers where the item is. Remove them and set the project to %.2f BPM, the item's tempo?",
@@ -1397,6 +1438,7 @@ STRINGS.en = {
 
   menu_analyze = "Analyze beats of selected items",
   menu_warp = "Warp: item follows project tempo",
+  menu_rate = "Warp without stretch markers: item follows project tempo by its speed (steady tempo)",
   menu_tempo = "Tempo map: project follows item",
   menu_bpm = "Project tempo: project takes the item's BPM (fixed tempo)",
   menu_match = "Match groove: warp items to first item",
@@ -1422,6 +1464,7 @@ STRINGS.en = {
   menu_halve = "Halve the BPM (every other beat)",
 
   undo_analyze = "reawarp: analyze beats",
+  undo_rate = "reawarp: warp without stretch markers",
   undo_warp = "reawarp: warp to project tempo",
   undo_tempo = "reawarp: tempo map from item",
   undo_bpm = "reawarp: project tempo from item",
@@ -1451,6 +1494,7 @@ STRINGS.en = {
   regrid_warp = "%s: the song now plays at %.0f%% of its original speed, at the project tempo (%.1f BPM). Warp applied again.",
   regrid_match = "%s: the item now plays at %.0f%% of its original speed, matched to %s (%.1f BPM).",
   mode_tempo = "tempo map",
+  mode_rate = "warp without stretch markers",
   mode_bpm = "project tempo",
   mode_warp = "warp",
   mode_match = "groove match",
@@ -1556,6 +1600,9 @@ STRINGS["pt-BR"] = {
     .. "O item foi deslocado %.3f s para alinhar o tempo forte. "
     .. "Atenção: outros itens com base de tempo em batidas podem ter se movido.",
   downbeat_set = "%s: batida %d definida como tempo 1 (%.0f ms do cursor, compasso %s). Aplique o warp ou o mapa de tempo novamente.",
+  rate_done = "%s: %.2f BPM, agora no tempo do projeto (%.2f BPM, velocidade %.1f%%), sem stretch markers. O tempo forte cai no compasso %d; as batidas ficam a no máximo %d ms da grade.",
+  rate_ask = "%s varia de tempo: com uma só velocidade para a música inteira, uma batida ficaria até %d ms fora da grade. O Warp (com stretch markers) acompanha melhor.\n\nAplicar mesmo assim?",
+  rate_map = " O tempo do projeto muda dentro do item: uma só velocidade segue apenas o tempo do seu tempo forte; o Warp acompanha um mapa de tempo.",
   bpm_done = "%s: tempo do projeto ajustado para %.2f BPM (fixo, sem mapa de tempo). O item foi deslocado %.3f s para o tempo forte cair no compasso %d. Atenção: outros itens com base de tempo em batidas podem ter se movido.",
   bpm_varies = " O tempo do item varia de %.1f a %.1f BPM: numa música com tempo variável, o Mapa de tempo ou o Warp acompanham melhor.",
   ask_bpm_map = "O projeto tem marcadores de tempo no trecho do item. Removê-los e ajustar o projeto para %.2f BPM, o tempo do item?",
@@ -1584,6 +1631,7 @@ STRINGS["pt-BR"] = {
 
   menu_analyze = "Analisar batidas dos itens selecionados",
   menu_warp = "Warp: item segue o tempo do projeto",
+  menu_rate = "Warp sem stretch markers: item segue o tempo do projeto pela velocidade (tempo fixo)",
   menu_tempo = "Mapa de tempo: projeto segue o item",
   menu_bpm = "Tempo do projeto: projeto assume o BPM do item (tempo fixo)",
   menu_match = "Combinar groove: ajustar itens ao primeiro item",
@@ -1609,6 +1657,7 @@ STRINGS["pt-BR"] = {
   menu_halve = "BPM pela metade (uma batida sim, outra não)",
 
   undo_analyze = "reawarp: analisar batidas",
+  undo_rate = "reawarp: warp sem stretch markers",
   undo_warp = "reawarp: warp para o tempo do projeto",
   undo_tempo = "reawarp: mapa de tempo a partir do item",
   undo_bpm = "reawarp: tempo do projeto a partir do item",
@@ -1638,6 +1687,7 @@ STRINGS["pt-BR"] = {
   regrid_warp = "%s: a música agora toca a %.0f%% da velocidade original, no tempo do projeto (%.1f BPM). Warp aplicado de novo.",
   regrid_match = "%s: o item agora toca a %.0f%% da velocidade original, ajustado a %s (%.1f BPM).",
   mode_tempo = "mapa de tempo",
+  mode_rate = "warp sem stretch markers",
   mode_bpm = "tempo do projeto",
   mode_warp = "warp",
   mode_match = "combinar groove",
@@ -1743,6 +1793,9 @@ STRINGS.es = {
     .. "El ítem se movió %.3f s para alinear su tiempo fuerte. "
     .. "Nota: es posible que otros ítems con base de tiempo en pulsos se hayan movido.",
   downbeat_set = "%s: el pulso %d es ahora el pulso 1 (a %.0f ms del cursor, compás %s). Vuelva a aplicar el warp o el mapa de tempo.",
+  rate_done = "%s: %.2f BPM, ahora al tempo del proyecto (%.2f BPM, velocidad %.1f%%), sin stretch markers. El tiempo fuerte cae en el compás %d; los pulsos quedan a lo sumo a %d ms de la cuadrícula.",
+  rate_ask = "%s varía de tempo: con una sola velocidad para toda la canción, un pulso quedaría hasta %d ms fuera de la cuadrícula. El Warp (con stretch markers) la sigue mejor.\n\n¿Aplicar de todos modos?",
+  rate_map = " El tempo del proyecto cambia dentro del ítem: una sola velocidad sigue solo el tempo de su tiempo fuerte; el Warp sigue un mapa de tempo.",
   bpm_done = "%s: tempo del proyecto ajustado a %.2f BPM (fijo, sin mapa de tempo). El ítem se movió %.3f s para que su tiempo fuerte caiga en el compás %d. Nota: es posible que otros ítems con base de tiempo en pulsos se hayan movido.",
   bpm_varies = " El tempo del ítem varía de %.1f a %.1f BPM: en una canción con tempo variable, el Mapa de tempo o el Warp la siguen mejor.",
   ask_bpm_map = "El proyecto tiene marcadores de tempo en la zona del ítem. ¿Eliminarlos y ajustar el proyecto a %.2f BPM, el tempo del ítem?",
@@ -1771,6 +1824,7 @@ STRINGS.es = {
 
   menu_analyze = "Analizar los pulsos de los ítems seleccionados",
   menu_warp = "Warp: el ítem sigue el tempo del proyecto",
+  menu_rate = "Warp sin stretch markers: el ítem sigue el tempo del proyecto por su velocidad (tempo fijo)",
   menu_tempo = "Mapa de tempo: el proyecto sigue al ítem",
   menu_bpm = "Tempo del proyecto: el proyecto toma el BPM del ítem (tempo fijo)",
   menu_match = "Igualar groove: ajustar ítems al primer ítem",
@@ -1796,6 +1850,7 @@ STRINGS.es = {
   menu_halve = "Reducir el BPM a la mitad (un pulso de cada dos)",
 
   undo_analyze = "reawarp: analizar pulsos",
+  undo_rate = "reawarp: warp sin stretch markers",
   undo_warp = "reawarp: warp al tempo del proyecto",
   undo_tempo = "reawarp: mapa de tempo desde el ítem",
   undo_bpm = "reawarp: tempo del proyecto desde el ítem",
@@ -1825,6 +1880,7 @@ STRINGS.es = {
   regrid_warp = "%s: la canción ahora suena al %.0f%% de su velocidad original, al tempo del proyecto (%.1f BPM). Se volvió a aplicar el warp.",
   regrid_match = "%s: el ítem ahora suena al %.0f%% de su velocidad original, ajustado a %s (%.1f BPM).",
   mode_tempo = "mapa de tempo",
+  mode_rate = "warp sin stretch markers",
   mode_bpm = "tempo del proyecto",
   mode_warp = "warp",
   mode_match = "igualar groove",
@@ -3400,6 +3456,117 @@ end
 -- loop) without a tempo map: one BPM for the project (or for the tempo marker
 -- in effect at the item), and the item is moved (less than half a bar) so its
 -- downbeat falls on a bar line. The item keeps its own speed.
+-- The song's beat period from all its beats (a straight line through them;
+-- a loop, a whole number of beats, from its length) and its BPM, rounded when
+-- within 0.02 of a whole number.
+local function steady_bpm(g)
+  local t, n, sig = g.t, #g.t, g.sig
+  local sj, st = 0, 0
+  for j = 1, n do sj, st = sj + j, st + t[j] end
+  local mj, mt = sj / n, st / n
+  local num, den = 0, 0
+  for j = 1, n do num, den = num + (j - mj) * (t[j] - mt), den + (j - mj) ^ 2 end
+  local p = num / den
+  local k = g.len / p
+  if n <= 64 and k >= 2 and math.abs(k - math.floor(k + 0.5)) < 0.03 then p = g.len / math.floor(k + 0.5) end
+  local bpm = 60 * sig.qn / p
+  if math.abs(bpm - math.floor(bpm + 0.5)) < 0.02 then bpm = math.floor(bpm + 0.5) end
+  return bpm
+end
+
+-- Warp without stretch markers: for a song with a steady tempo (made to a
+-- click), the item takes the project tempo by its speed alone (pitch kept),
+-- its downbeat on the nearest bar line, and a "beats (position, length,
+-- rate)" timebase, so REAPER keeps it in time if the project tempo changes.
+-- The project tempo is not touched. A song whose tempo varies would drift
+-- from the grid: past 30 ms reawarp asks first.
+function A.rate(items, s)
+  local out = {}
+  for _, it in ipairs(items) do
+    local item, take = it.item, it.take
+    local _, chunk = r.GetItemStateChunk(item, "", false)
+    local timebase = r.GetMediaItemInfo_Value(item, "C_BEATATTACHMODE")
+    r.SetMediaItemInfo_Value(item, "C_BEATATTACHMODE", 0)
+    local g, err = beat_grid(it, s)
+    if not g then
+      r.SetMediaItemInfo_Value(item, "C_BEATATTACHMODE", timebase)
+      out[#out + 1] = txt("err_item", it.name, err)
+    elseif #g.t < 4 then
+      r.SetItemStateChunk(item, chunk, false)
+      out[#out + 1] = txt("err_few_beats", it.name)
+    else
+      local t, d, sig = g.t, g.down, g.sig
+      local bpm = steady_bpm(g)
+      local P0 = r.GetMediaItemInfo_Value(item, "D_POSITION")
+      local _, _, pbpm = r.TimeMap_GetTimeSigAtTime(0, P0 + t[d])
+      local R = pbpm / bpm
+      -- where each beat would land with one speed, against the even beats
+      -- from the downbeat (the grid, at a steady project tempo)
+      local per = 60 * sig.qn / bpm
+      local dev = 0
+      for j = 1, #t do
+        local e = math.abs((t[j] - t[d]) - (j - d) * per) / R
+        if e > dev then dev = e end
+      end
+      local go = true
+      if dev > 0.03 then
+        go = r.ShowMessageBox(txt("rate_ask", it.name, math.floor(dev * 1000 + 0.5)), "reawarp", 4) == 6
+      end
+      if not go then
+        r.SetItemStateChunk(item, chunk, false)
+      else
+        local followers = #items == 1 and collect_followers(item, s, P0, P0 + g.len, false) or {}
+        local Abar, m = nearest_bar(P0 + t[d] / R)
+        local X = Abar - t[d] / R
+        for _ = 1, 256 do
+          local min_u = 0
+          for _, f in ipairs(followers) do min_u = math.min(min_u, (f.pos - P0) / R) end
+          if X + min_u >= 0 then break end
+          m = m + 1
+          Abar = bar_time(m)
+          X = Abar - t[d] / R
+        end
+        local newlen = g.len / R
+        r.SetMediaItemTakeInfo_Value(take, "D_PLAYRATE", R)
+        r.SetMediaItemTakeInfo_Value(take, "B_PPITCH", 1)
+        r.SetMediaItemInfo_Value(item, "D_POSITION", X)
+        r.SetMediaItemInfo_Value(item, "D_LENGTH", newlen)
+        set_prepos(item, X)
+        set_lastpos(item, X)
+        r.SetMediaItemInfo_Value(item, "C_BEATATTACHMODE", s.follow ~= 0 and 1 or timebase)
+        r.GetSetMediaItemTakeInfo_String(take, EXT_MODE, "rate", true)
+        r.UpdateItemInProject(item)
+        for _, f in ipairs(followers) do
+          local nf = X + (f.pos - P0) / R
+          local frate = f.take and r.GetMediaItemTakeInfo_Value(f.take, "D_PLAYRATE") or 1
+          if f.take then
+            r.SetMediaItemTakeInfo_Value(f.take, "D_PLAYRATE", frate * R)
+            if not f.is_midi then r.SetMediaItemTakeInfo_Value(f.take, "B_PPITCH", 1) end
+          end
+          r.SetMediaItemInfo_Value(f.item, "D_POSITION", nf)
+          r.SetMediaItemInfo_Value(f.item, "D_LENGTH", f.len / R)
+          set_prepos(f.item, nf)
+          set_lastpos(f.item, nf)
+          r.SetMediaItemInfo_Value(f.item, "C_BEATATTACHMODE", s.follow ~= 0 and 1 or f.timebase)
+          r.UpdateItemInProject(f.item)
+        end
+        -- a tempo change within the item: one speed follows only the tempo at its downbeat
+        local note = ""
+        for i = 0, r.CountTempoTimeSigMarkers(0) - 1 do
+          local _, tp, _, _, tb = r.GetTempoTimeSigMarker(0, i)
+          if tp > X + 1e-3 and tp < X + newlen - 1e-3 and math.abs(tb - pbpm) > 0.01 then note = txt("rate_map"); break end
+        end
+        local pnum, pden = r.TimeMap_GetTimeSigAtTime(0, Abar)
+        if not sig_compatible(sig, pnum, pden) then note = note .. txt("sig_mismatch", sig_str(sig), pnum, pden) end
+        local _, bar = r.TimeMap2_timeToBeats(0, Abar)
+        out[#out + 1] = txt("rate_done", it.name, bpm, pbpm, 100 * R, bar + 1, math.floor(dev * 1000 + 0.5)) .. note
+      end
+    end
+  end
+  local text = table.concat(out, "\n")
+  return text, text
+end
+
 function A.bpm(items, s)
   local it = items[1]
   local item, take = it.item, it.take
@@ -3733,7 +3900,7 @@ local function regrid(items, s, double)
     local function avg(srcs) return 60 * (#srcs - 1) * sig.qn / (srcs[#srcs] - srcs[1]) end
     local _, mode = r.GetSetMediaItemTakeInfo_String(take, EXT_MODE, "", false)
     local grid_double = double
-    if mode == "warp" or mode == "match" then grid_double = not double end
+    if mode == "warp" or mode == "match" or mode == "rate" then grid_double = not double end
     local old = {}
     for j, m in ipairs(list) do old[j] = m.src end
 
@@ -3785,8 +3952,8 @@ local function regrid(items, s, double)
     elseif mode == "bpm" and n == 1 then
       A.bpm({ it }, s)
       done[#done + 1] = txt("regrid_applied", it.name, avg(old), avg(new), txt("mode_bpm"))
-    elseif mode == "warp" then
-      A.warp({ it }, s_one)
+    elseif mode == "warp" or mode == "rate" then
+      if mode == "rate" then A.rate({ it }, s_one) else A.warp({ it }, s_one) end
       local pos = r.GetMediaItemInfo_Value(it.item, "D_POSITION")
       local pq = r.TimeMap2_timeToQN(0, pos)
       local pbpm = 60 * (r.TimeMap2_timeToQN(0, pos + 30) - pq) / 30
@@ -3841,6 +4008,8 @@ function A.downbeat(items, s)
     s._downbeat_changed = nil
   elseif mode == "bpm" then
     A.bpm({ it }, s)
+  elseif mode == "rate" then
+    A.rate({ it }, s)
   elseif mode == "warp" then
     A.warp({ it }, s)
   elseif mode == "match" then
@@ -4003,6 +4172,9 @@ local function shift_beat_markers(items, s, dir)
   elseif mode == "bpm" then
     A.bpm({ it }, s)
     applied = txt("mode_bpm")
+  elseif mode == "rate" then
+    A.rate({ it }, s)
+    applied = txt("mode_rate")
   elseif mode == "warp" then
     A.warp({ it }, s)
     applied = txt("mode_warp")
@@ -4079,6 +4251,9 @@ function A.add_beat(items, s)
     A.tempo({ it }, s)
     s._keep_tempo_pos = nil
     out = txt("beat_added_applied", it.name, clean_name, txt("mode_tempo"))
+  elseif mode == "rate" then
+    A.rate({ it }, s)
+    out = txt("beat_added_applied", it.name, clean_name, txt("mode_rate"))
   elseif mode == "warp" then
     A.warp({ it }, s)
     out = txt("beat_added_applied", it.name, clean_name, txt("mode_warp"))
@@ -4139,6 +4314,9 @@ function A.del_beat(items, s)
     A.tempo({ it }, s)
     s._keep_tempo_pos = nil
     out = txt("beat_deleted_applied", it.name, old_name, txt("mode_tempo"))
+  elseif mode == "rate" then
+    A.rate({ it }, s)
+    out = txt("beat_deleted_applied", it.name, old_name, txt("mode_rate"))
   elseif mode == "warp" then
     A.warp({ it }, s)
     out = txt("beat_deleted_applied", it.name, old_name, txt("mode_warp"))
@@ -4340,6 +4518,9 @@ function A.shift(items, s)
   elseif mode == "bpm" then
     A.bpm({ it }, s)
     out = out .. txt("shift_applied", txt("mode_bpm"))
+  elseif mode == "rate" then
+    A.rate({ it }, s)
+    out = out .. txt("shift_applied", txt("mode_rate"))
   elseif mode == "warp" then
     A.warp({ it }, s)
     out = out .. txt("shift_applied", txt("mode_warp"))
@@ -4990,6 +5171,7 @@ end
 local MAIN = {
   { "analyze", "menu_analyze" },
   { "warp", "menu_warp" },
+  { "rate", "menu_rate" },
   { "tempo", "menu_tempo" },
   { "bpm", "menu_bpm" },
   { "match", "menu_match" },
@@ -5203,6 +5385,7 @@ end
 local ACTION_FILES = {
   { "analyze", "reawarp - Analyze beats.lua" },
   { "warp", "reawarp - Warp item to project tempo.lua" },
+  { "rate", "reawarp - Warp item to project tempo without stretch markers.lua" },
   { "tempo", "reawarp - Tempo map from item.lua" },
   { "bpm", "reawarp - Fixed project tempo from item.lua" },
   { "match", "reawarp - Match groove to first item.lua" },
