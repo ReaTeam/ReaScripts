@@ -1,17 +1,14 @@
 -- @description reawarp: audio warping (beat detection, warp, tempo map, groove match, quantize)
 -- @author Gabriel Schuck
--- @version 1.0.9
+-- @version 1.0.10
 -- @license GPL-3.0-or-later
 -- @changelog
---   New action: Warp without stretch markers. For a song with a steady tempo (made
---   to a click), the item takes the project tempo by its speed alone (pitch kept),
---   its downbeat on a bar line, and follows later changes of the project tempo.
---   No stretch markers, and the project tempo is not touched (several songs in one
---   session). A song whose tempo varies would drift from the grid: reawarp asks first.
---   With one item selected, the other items follow it (multitrack).
---   Bug fix: where the snare plays ahead of the kick (beats 2 and 4 against 1 and 3),
---   the beats went onto the snare and the kick sounded late against the click
---   (heard on a drum stem). Each kind of beat now goes onto its own hits.
+--   Bug fixes after glue or copy:
+--   - A glued item lost its time signature (a waltz became 4/4).
+--   - Items cut near a beat left two beat markers at the cut, and the tempo map got
+--     an absurd tempo there (over 1000 BPM). Duplicate markers are now removed.
+--   - Beat markers inherited from another item (glue or copy) are analyzed again
+--     automatically, keeping beats edited by hand; reawarp says so once.
 -- @links
 --   GitHub https://github.com/gabrielschuck/reawarp
 -- @about
@@ -1438,6 +1435,7 @@ STRINGS.en = {
 
   menu_analyze = "Analyze beats of selected items",
   menu_warp = "Warp: item follows project tempo",
+  reanalyze_glued = "%s: its beat markers came from another item (glue or copy); analyzing it again.",
   menu_rate = "Warp without stretch markers: item follows project tempo by its speed (steady tempo)",
   menu_tempo = "Tempo map: project follows item",
   menu_bpm = "Project tempo: project takes the item's BPM (fixed tempo)",
@@ -1631,6 +1629,7 @@ STRINGS["pt-BR"] = {
 
   menu_analyze = "Analisar batidas dos itens selecionados",
   menu_warp = "Warp: item segue o tempo do projeto",
+  reanalyze_glued = "%s: os marcadores de batida vieram de outro item (glue ou cópia); analisando de novo.",
   menu_rate = "Warp sem stretch markers: item segue o tempo do projeto pela velocidade (tempo fixo)",
   menu_tempo = "Mapa de tempo: projeto segue o item",
   menu_bpm = "Tempo do projeto: projeto assume o BPM do item (tempo fixo)",
@@ -1824,6 +1823,7 @@ STRINGS.es = {
 
   menu_analyze = "Analizar los pulsos de los ítems seleccionados",
   menu_warp = "Warp: el ítem sigue el tempo del proyecto",
+  reanalyze_glued = "%s: los marcadores de pulso vinieron de otro ítem (glue o copia); analizando de nuevo.",
   menu_rate = "Warp sin stretch markers: el ítem sigue el tempo del proyecto por su velocidad (tempo fijo)",
   menu_tempo = "Mapa de tempo: el proyecto sigue al ítem",
   menu_bpm = "Tempo del proyecto: el proyecto toma el BPM del ítem (tempo fijo)",
@@ -2091,7 +2091,19 @@ local function take_sig(take, s)
   local m = parse_sig(s.timesig)
   if m then return m end
   local ok, v = r.GetSetMediaItemTakeInfo_String(take, EXT_SIG, "", false)
-  return (ok and parse_sig(v)) or parse_sig("4/4")
+  local sig = ok and parse_sig(v)
+  if sig then return sig end
+  -- no stored analysis, but beat markers: an item glued (or copied from
+  -- another project) keeps its take markers and loses the stored signature.
+  -- Their labels (RW bar.beat) say how many beats a bar has: a waltz stays
+  -- in 3/4 instead of becoming 4/4.
+  local most = 0
+  for i = 0, r.GetNumTakeMarkers(take) - 1 do
+    local _, name = r.GetTakeMarker(take, i)
+    local b = tonumber(name:match("^RW %-?%d+%.(%d+)"))
+    if b and b > most then most = b end
+  end
+  return most >= 2 and most <= 12 and most ~= 4 and parse_sig(most .. "/4") or parse_sig("4/4")
 end
 
 local function stretch_markers(take)
@@ -2288,6 +2300,47 @@ local function rw_markers(take)
     end
   end
   table.sort(list, function(a, b) return a.src < b.src end)
+  -- An extra beat marker, much closer to its neighbour than a beat: gluing
+  -- items split near a beat keeps the marker of each side (heard: 1 ms and
+  -- 51 ms apart, and the tempo map got a beat at 118000 or 1178 BPM). Under a
+  -- quarter of the beats around (or 20 ms), one of the two goes: the edited
+  -- one stays, else the one that leaves the beats around more even.
+  local n = #list
+  if n < 2 then return list end
+  local gaps = {}
+  for j = 2, n do gaps[#gaps + 1] = list[j].src - list[j - 1].src end
+  local drop
+  for j = 2, n do
+    local w = {}
+    for k = math.max(1, j - 5), math.min(#gaps, j + 3) do w[#w + 1] = gaps[k] end
+    table.sort(w)
+    local beat = w[(#w + 1) // 2]
+    local a, b = list[j - 1], list[j]
+    if b.src - a.src < math.max(0.02, 0.25 * beat) then
+      local pick
+      if b.edited ~= a.edited then
+        pick = b.edited and a or b
+      else
+        -- keep the one whose beats either side are most alike
+        local prev, nxt = list[j - 2], list[j + 1]
+        local function unevenness(m)
+          if not prev or not nxt then return 0 end
+          return math.abs((m.src - prev.src) - (nxt.src - m.src))
+        end
+        if prev and nxt then
+          pick = unevenness(a) <= unevenness(b) and b or a
+        else
+          pick = prev and b or a -- at an end: keep the one nearer the inside
+        end
+      end
+      drop = pick
+      break
+    end
+  end
+  if drop then
+    r.DeleteTakeMarker(take, drop.idx)
+    return rw_markers(take)
+  end
   return list
 end
 
@@ -2296,6 +2349,38 @@ local function clear_rw_markers(take)
     local _, name = r.GetTakeMarker(take, i)
     if name:match("^RW") then r.DeleteTakeMarker(take, i) end
   end
+end
+
+-- Notes for the result of the running action (see run_action).
+local action_notes = {}
+-- Beat markers edited by hand (name ending in "*") of a take whose markers
+-- came from another item: put back by the new analysis (see analyze).
+local kept_edits = {}
+
+-- Beat markers of the item, if an analysis of this item made them. Beat
+-- markers without the stored analysis (its time signature) came from another
+-- item: a glue keeps the take markers of the items glued and loses what the
+-- analysis stored (heard: a waltz glued turned 4/4, and items cut near a beat
+-- and glued had two markers on one beat). They no longer match the audio, so
+-- they are removed and the item is analyzed again, without asking: said once,
+-- at the start of the result. The markers edited by hand are put back on
+-- the new beats (see analyze).
+local function own_rw_markers(it)
+  local take = it.take
+  local list = rw_markers(take)
+  if #list == 0 then return list end
+  local ok, v = r.GetSetMediaItemTakeInfo_String(take, EXT_SIG, "", false)
+  if ok and v ~= "" then return list end
+  local edits = {}
+  for _, m in ipairs(list) do
+    if m.edited then edits[#edits + 1] = m.src end
+  end
+  kept_edits[take] = #edits > 0 and edits or nil
+  clear_rw_markers(take)
+  local note = txt("reanalyze_glued", it.name)
+  for _, n in ipairs(action_notes) do if n == note then return {} end end
+  action_notes[#action_notes + 1] = note
+  return {}
 end
 
 local function label(j, down, group, edited)
@@ -2760,9 +2845,29 @@ local function analyze(it, s)
 
   local offs = r.GetMediaItemTakeInfo_Value(take, "D_STARTOFFS")
   clear_rw_markers(take)
-  for j, b in ipairs(res.beats) do
-    local name, col = label(j, res.downbeat, sig.group)
-    r.SetTakeMarker(take, -1, name, offs + item_off + b, col)
+  local pos, edited = {}, {}
+  for j, b in ipairs(res.beats) do pos[j] = offs + item_off + b end
+  -- markers edited by hand before a glue: each replaces the nearest new beat
+  -- (within half a beat), so the corrections are kept
+  local edits = kept_edits[take]
+  kept_edits[take] = nil
+  if edits and #pos >= 2 then
+    for _, e in ipairs(edits) do
+      local bj, bd
+      for j = 1, #pos do
+        local d = math.abs(pos[j] - e)
+        if not bd or d < bd then bj, bd = j, d end
+      end
+      local beat = (pos[math.min(#pos, bj + 1)] - pos[math.max(1, bj - 1)]) / (math.min(#pos, bj + 1) - math.max(1, bj - 1))
+      local before, after = pos[bj - 1], pos[bj + 1]
+      if bd < 0.5 * beat and (not before or e > before) and (not after or e < after) then
+        pos[bj], edited[bj] = e, true
+      end
+    end
+  end
+  for j = 1, #pos do
+    local name, col = label(j, res.downbeat, sig.group, edited[j])
+    r.SetTakeMarker(take, -1, name, pos[j], col)
   end
   local alt = {}
   for i, b in ipairs(res.alt or {}) do alt[i] = offs + item_off + b end
@@ -2774,7 +2879,7 @@ end
 -- Beat grid of a neutralized take, in item time. Analyzes if there are no markers.
 local function beat_grid(it, s, keep_pos)
   local take = it.take
-  local list = rw_markers(take)
+  local list = own_rw_markers(it)
   if #list < 4 then
     local res, err = analyze(it, s)
     if not res then return nil, err end
@@ -2844,7 +2949,7 @@ end
 -- neutralizing the reference item if it already has RW markers.
 local function ref_beat_grid(ref, s)
   local take = ref.take
-  local list = rw_markers(take)
+  local list = own_rw_markers(ref)
   if #list < 4 then
     local res, err = analyze(ref, s)
     if not res then return nil, err end
@@ -3889,7 +3994,7 @@ local function regrid(items, s, double)
   if #items > 1 then s_one = setmetatable({ sync = 0 }, { __index = s }) end
   for n, it in ipairs(items) do
     local take = it.take
-    local list = rw_markers(take)
+    local list = own_rw_markers(it)
     if #list < 4 then
       local res, err = analyze(it, s)
       if not res then return txt("err_item", it.name, err) end
@@ -3986,7 +4091,7 @@ function A.downbeat(items, s)
   if not it then return txt("cursor_off") end
   local item, take = it.item, it.take
   local pos = r.GetMediaItemInfo_Value(item, "D_POSITION")
-  local list = rw_markers(take)
+  local list = own_rw_markers(it)
   if #list == 0 then
     local res, err = analyze(it, s)
     if not res then return txt("err_item", it.name, err) end
@@ -4027,7 +4132,7 @@ local function step_beat(items, s, dir)
   local cur = r.GetCursorPosition()
   local it = pick_beat_item(items, cur, true) or items[1]
   local item, take = it.item, it.take
-  local list = rw_markers(take)
+  local list = own_rw_markers(it)
   if #list == 0 then
     local res, err = analyze(it, s)
     if not res then return txt("err_item", it.name, err) end
@@ -4094,7 +4199,7 @@ local function shift_beat_markers(items, s, dir)
   local pos = r.GetMediaItemInfo_Value(item, "D_POSITION")
   remember_original(item)
   local mode = effective_mode(item, take)
-  local list = rw_markers(take)
+  local list = own_rw_markers(it)
   if #list == 0 then
     local res, err = analyze(it, s)
     if not res then return txt("err_item", it.name, err) end
@@ -4210,7 +4315,7 @@ function A.add_beat(items, s)
   local pos = r.GetMediaItemInfo_Value(item, "D_POSITION")
   remember_original(item)
   local mode = effective_mode(item, take)
-  local list = rw_markers(take)
+  local list = own_rw_markers(it)
   if #list == 0 then
     local res, err = analyze(it, s)
     if not res then return txt("err_item", it.name, err) end
@@ -4280,7 +4385,7 @@ function A.del_beat(items, s)
   local pos = r.GetMediaItemInfo_Value(item, "D_POSITION")
   remember_original(item)
   local mode = effective_mode(item, take)
-  local list = rw_markers(take)
+  local list = own_rw_markers(it)
   if #list == 0 then
     local res, err = analyze(it, s)
     if not res then return txt("err_item", it.name, err) end
@@ -4351,7 +4456,7 @@ function A.shift(items, s)
   local item, take = it.item, it.take
   remember_original(item)
   local mode = effective_mode(item, take)
-  local list = rw_markers(take)
+  local list = own_rw_markers(it)
   if #list < 4 then
     local res, err = analyze(it, s)
     if not res then return txt("err_item", it.name, err) end
@@ -5264,6 +5369,7 @@ function core.run(action)
     return
   end
 
+  for k in pairs(action_notes) do action_notes[k] = nil end
   local items = selected_takes()
   if #items == 0 and action ~= "retempo" then report(txt("select_item")); return end
 
@@ -5358,6 +5464,10 @@ function core.run(action)
       report(m)
       if visual then note(m) end
     elseif result ~= nil then
+      if #action_notes > 0 and type(result) == "string" then
+        result = table.concat(action_notes, "\n") .. "\n" .. result
+        if type(spoken) == "string" then spoken = table.concat(action_notes, " ") .. " " .. spoken end
+      end
       -- the analysis report is read in a dialog (it explains what to check next)
       if action == "analyze" then msg(result)
       else
